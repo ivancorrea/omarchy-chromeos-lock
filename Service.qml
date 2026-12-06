@@ -20,7 +20,8 @@ Item {
   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
 
   // Options live inline on this plugin's entry in ~/.config/omarchy/shell.json:
-  //   { "id": "ivancorrea.chromeos-lock", "weather": true, "keepScreenOnAC": true }
+  //   { "id": "ivancorrea.chromeos-lock", "weather": true, "keepScreenOnAC": true,
+  //     "activateOnAnyInput": true }
   readonly property string pluginId: "ivancorrea.chromeos-lock"
   property var pluginSettings: ({})
   // Weather stays off until shell.json has been read, so a saved
@@ -28,6 +29,7 @@ Item {
   property bool pluginSettingsLoaded: false
   readonly property bool weatherEnabled: pluginSettingsLoaded && pluginSettings.weather !== false
   readonly property bool keepScreenOnAC: pluginSettings.keepScreenOnAC !== false
+  readonly property bool activateOnAnyInput: pluginSettings.activateOnAnyInput !== false
 
   function readPluginSettings(raw) {
     var next = {}
@@ -565,6 +567,7 @@ Item {
         backgroundVersion: root.backgroundVersion
         userName: root.userName
         weatherEnabled: root.weatherEnabled
+        activateOnAnyInput: root.activateOnAnyInput
         fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
         fingerprintUnavailable: root.fingerprintUnavailable
         authenticatingPassword: root.authenticatingPassword
@@ -604,6 +607,7 @@ Item {
       userName: root.userName
       // The preview stays local: it never fetches weather.
       weatherEnabled: false
+      activateOnAnyInput: root.activateOnAnyInput
       fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
       fingerprintUnavailable: root.fingerprintUnavailable
       authenticatingPassword: false

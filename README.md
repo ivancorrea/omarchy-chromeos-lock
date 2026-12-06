@@ -9,7 +9,7 @@ A lock screen for [Omarchy](https://omarchy.org) modeled on ChromeOS.
 It has two modes:
 
 - **Ambient** (when nobody is using the machine): sharp wallpaper, a large clock with the current weather and date at the bottom left, the playing track at the top right, and a shut down button with the battery level at the bottom right.
-- **Active** (after you move the mouse or press a key): the wallpaper blurs and dims, and your avatar, name and a pill-shaped password field fade in. After 20 seconds with no activity and an empty field it returns to ambient.
+- **Active** (after you move the mouse or press a key, or only on Enter, a click or typing with `activateOnAnyInput` off): the wallpaper blurs and dims, and your avatar, name and a pill-shaped password field fade in. After 20 seconds with no activity and an empty field it returns to ambient.
 
 It also:
 
@@ -50,6 +50,7 @@ Options go on the plugin's entry in the `plugins` list of `~/.config/omarchy/she
 |---|---|---|
 | `weather` | `true` | Shows the current temperature and conditions next to the clock. |
 | `keepScreenOnAC` | `true` | Keeps the locked screen lit on AC power. Set it to `false` to blank the screen a few seconds after locking, as Omarchy does by default. |
+| `activateOnAnyInput` | `true` | Any mouse movement or key press brings up the avatar and password field. Set it to `false` to stay on the ambient screen until you press Enter, click, or start typing. Handy on laptops, where opening the lid often brushes the touchpad. |
 
 ### Weather and network access
 

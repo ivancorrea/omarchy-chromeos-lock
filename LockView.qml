@@ -12,7 +12,8 @@ import "WeatherModel.js" as WeatherModel
 // ChromeOS-style lock.
 // Ambient: sharp wallpaper, big clock + weather bottom-left, now playing
 // top-right, shut down + battery bottom-right.
-// Active (mouse/keyboard): wallpaper blurs, avatar + pill password field fade in;
+// Active (mouse/keyboard, or only Enter/click/typing with activateOnAnyInput off):
+// wallpaper blurs, avatar + pill password field fade in;
 // back to ambient after a stretch with no activity and an empty field.
 Item {
   id: root
@@ -33,6 +34,10 @@ Item {
   // Fetches current conditions from Open-Meteo every 15 minutes and on lock.
   // Turned off with "weather": false on the plugin's entry in shell.json.
   property bool weatherEnabled: true
+  // false: pointer movement and keys other than Enter only wake the display;
+  // the password view waits for Enter, a click, or typing. Suits laptops,
+  // where opening the lid usually brushes the touchpad.
+  property bool activateOnAnyInput: true
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -125,7 +130,9 @@ Item {
       pointerStartY = y
       return
     }
-    if (Math.abs(x - pointerStartX) + Math.abs(y - pointerStartY) > 6) noteActivity()
+    // With activateOnAnyInput off, movement only keeps an open view open.
+    if ((activateOnAnyInput || podShown)
+        && Math.abs(x - pointerStartX) + Math.abs(y - pointerStartY) > 6) noteActivity()
   }
 
   function noteActivity() {
@@ -612,7 +619,12 @@ Item {
             }
 
             Keys.onPressed: function(event) {
-              root.noteActivity()
+              // Typed characters show the view anyway, through the non-empty field.
+              if (root.activateOnAnyInput || root.podShown
+                  || event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                root.noteActivity()
+              else
+                root.wakeRequested()
               if (event.isAutoRepeat && root.dropsAutoRepeat(event.key)) {
                 event.accepted = true
                 return
