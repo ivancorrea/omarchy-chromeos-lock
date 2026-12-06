@@ -284,14 +284,27 @@ Item {
   }
 
   function armBlankTimer(delayMs) {
-    idleBlankTimer.interval = delayMs || idleBlankTimer.idleMs
-    idleBlankTimer.armedAt = Date.now()
+    var now = Date.now()
+    var targetMs = delayMs || idleBlankTimer.idleMs
+    if (idleBlankTimer.running && idleBlankTimer.armedAt > 0) {
+      var elapsedMs = now - idleBlankTimer.armedAt
+      if (elapsedMs > idleBlankTimer.interval + 2000) targetMs = Math.max(targetMs, idleBlankTimer.resumeMs)
+      else if (elapsedMs >= 0 && idleBlankTimer.interval - elapsedMs > targetMs) return
+    }
+    idleBlankTimer.interval = targetMs
+    idleBlankTimer.armedAt = now
     idleBlankTimer.restart()
   }
 
-  function runWake() {
+  function runWake(delayMs) {
+    if (lockRequested && fingerprintPaused && fingerprintResumeTimer.running
+        && FingerprintModel.spannedSleep(Date.now() - fingerprintResumeTimer.lastTickMs, fingerprintResumeTimer.interval)) {
+      fingerprintResumeTimer.stop()
+      fingerprintSleptWhilePaused = true
+      delayMs = Math.max(delayMs || 0, idleBlankTimer.resumeMs)
+    }
     if (!wakeProcess.running) wakeProcess.running = true
-    if (lockRequested) armBlankTimer()
+    if (lockRequested) armBlankTimer(delayMs)
     resumeFingerprint()
     nudgeFingerprint()
   }
@@ -721,8 +734,9 @@ Item {
       if (slept && root.lockRequested && root.fingerprintPaused) {
         stop()
         root.fingerprintSleptWhilePaused = true
-        root.resumeFingerprint()
-        root.armBlankTimer(idleBlankTimer.resumeMs)
+        // A panel blanked before the sleep stays dark through the resume, and
+        // opening the lid is no input that would light it.
+        root.runWake(idleBlankTimer.resumeMs)
       } else if (slept || !root.fingerprintPaused || --ticksLeft <= 0) {
         stop()
       }
@@ -945,6 +959,12 @@ Item {
 
     function isLocked(): string {
       return root.currentlyLocked() ? "true" : "false"
+    }
+
+    function wake(): string {
+      if (!root.currentlyLocked()) return "unlocked"
+      root.runWake()
+      return "ok"
     }
 
     function status(): string {
