@@ -7,6 +7,7 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import "FingerprintModel.js" as FingerprintModel
+import "FaceUnlockModel.js" as FaceUnlockModel
 
 Item {
   id: root
@@ -28,6 +29,21 @@ Item {
   property bool pluginSettingsLoaded: false
   readonly property bool weatherEnabled: pluginSettingsLoaded && pluginSettings.weather !== false
   readonly property bool keepScreenOnAC: pluginSettings.keepScreenOnAC !== false
+  property bool faceAutoStartOverrideSet: false
+  property bool faceAutoStartOverride: true
+  readonly property bool faceAutoStart: faceAutoStartOverrideSet ? faceAutoStartOverride : (pluginSettings.faceAutoStart !== false)
+  property string faceDropStyleOverride: ""
+  readonly property string faceDropStyle: faceDropStyleOverride.length > 0 ? faceDropStyleOverride : (pluginSettings.faceDropStyle === "top" ? "top" : "subtle")
+  readonly property var facePamModuleSetting: pluginSettings.facePamModule !== undefined ? pluginSettings.facePamModule : ""
+  readonly property string detectedFaceEngine: passwordPamConfigured
+    ? FaceUnlockModel.detectPamFaceModule(passwordPamText, facePamModuleSetting)
+    : ""
+  readonly property bool faceUnlockAvailable: pluginSettings.faceUnlock === false
+    ? false
+    : (pluginSettings.faceUnlock === true ? passwordPamConfigured : detectedFaceEngine.length > 0)
+  readonly property string faceEngine: faceUnlockAvailable
+    ? (detectedFaceEngine.length > 0 ? detectedFaceEngine : "custom")
+    : ""
 
   function readPluginSettings(raw) {
     var next = {}
@@ -56,6 +72,15 @@ Item {
   property bool pendingSessionLock: false
   property bool authenticatingPassword: false
   property bool passwordAttemptSettled: true
+  property bool passwordAttemptHadPassword: false
+  property string passwordPamText: ""
+  property string faceState: "hidden"
+  property bool faceScanStarting: false
+  property bool facePasswordPrompt: false
+  property bool faceUnlockPending: false
+  property bool faceAutoStartArmed: false
+  readonly property int faceMinScanMs: faceDropStyle === "top" ? 500 : 350
+  property double faceScanStartedAt: 0
   property bool fingerprintAuthenticating: false
   property bool passwordPamConfigured: false
   property bool fingerprintConfigured: false
@@ -225,12 +250,91 @@ Item {
     console.log("omarchy lock " + lastEventAt + " " + event)
   }
 
+  function beginFaceScan() {
+    faceScanStartDelayTimer.stop()
+    faceScanStarting = false
+    if (faceState === "scanning") return
+    faceState = "scanning"
+    facePasswordPrompt = false
+    faceUnlockPending = false
+    faceScanStartedAt = Date.now()
+    faceHideTimer.stop()
+    faceUnlockTimer.stop()
+    faceSuccessTimer.stop()
+  }
+
+  function faceScanMissed() {
+    faceScanStartDelayTimer.stop()
+    faceScanStarting = false
+    faceUnlockPending = false
+    faceUnlockTimer.stop()
+    faceSuccessTimer.stop()
+    if (faceState !== "scanning") return
+    faceState = "failure"
+    faceHideTimer.restart()
+  }
+
+  function faceScanSucceeded() {
+    faceUnlockPending = true
+    var wait = faceMinScanMs - (Date.now() - faceScanStartedAt)
+    if (wait > 0) {
+      faceSuccessTimer.interval = wait
+      faceSuccessTimer.restart()
+      return
+    }
+    showFaceSuccess()
+  }
+
+  function showFaceSuccess() {
+    faceState = "success"
+    faceHideTimer.stop()
+    faceUnlockTimer.restart()
+  }
+
+  function clearFace() {
+    faceScanStartDelayTimer.stop()
+    faceScanStarting = false
+    faceState = "hidden"
+    facePasswordPrompt = false
+    faceUnlockPending = false
+    faceAutoStartArmed = false
+    faceHideTimer.stop()
+    faceUnlockTimer.stop()
+    faceSuccessTimer.stop()
+    faceAutoStartTimer.stop()
+  }
+
+  function abortPendingPasswordPrompt() {
+    if (!passwordPam.active) return
+    passwordAttemptSettled = true
+    passwordAttemptHadPassword = false
+    authenticatingPassword = false
+    pendingPassword = ""
+    facePasswordPrompt = false
+    passwordPam.abort()
+  }
+
+  function handlePamMessage() {
+    if (root.faceUnlockAvailable
+        && FaceUnlockModel.isFaceInfoMessage(passwordPam.message, passwordPam.responseRequired, passwordPam.messageIsError)) {
+      beginFaceScan()
+    } else if (passwordPam.responseRequired) {
+      faceScanMissed()
+      facePasswordPrompt = true
+      if (pendingPassword.length === 0) authenticatingPassword = false
+    }
+    respondToPasswordPrompt()
+  }
+
   function resetAuthenticationState() {
     enteredPassword = ""
     pendingPassword = ""
     failureMessage = ""
     failedAttempts = 0
     authenticatingPassword = false
+    passwordAttemptSettled = true
+    passwordAttemptHadPassword = false
+    clearFace()
     fingerprintAuthenticating = false
     fingerprintUnreachedStreak = 0
     fingerprintAttemptFastError = false
@@ -258,6 +362,7 @@ Item {
     resetAuthenticationState()
     lockRequested = true
     armBlankTimer()
+    faceAutoStartArmed = faceUnlockAvailable && faceAutoStart
     logEvent("lock-requested")
     queueSessionLock()
 
@@ -290,10 +395,15 @@ Item {
   }
 
   function runWake() {
+    var wasPaused = fingerprintPaused
     if (!wakeProcess.running) wakeProcess.running = true
     if (lockRequested) armBlankTimer()
     resumeFingerprint()
     nudgeFingerprint()
+    if (wasPaused && lockRequested && faceUnlockAvailable && faceAutoStart
+        && enteredPassword.length === 0 && !authenticatingPassword && !faceUnlockPending) {
+      faceAutoStartTimer.restart()
+    }
   }
 
   // An attempt already running is left to finish under its own timeouts, so
@@ -393,24 +503,86 @@ Item {
 
   function submitPassword(value) {
     var password = String(value || "")
-    if (!lockRequested || authenticatingPassword || password.length === 0) return
+    if (!lockRequested || faceUnlockPending) return
+
+    if (password.length === 0) {
+      if (!faceUnlockAvailable || authenticatingPassword) return
+      runWake()
+      startFaceScan()
+      return
+    }
+
+    // If a face scan is currently running and the user typed a password and hit
+    // Enter, store pendingPassword so handlePamMessage() submits it the moment
+    // PAM reaches responseRequired (or abort if already waiting at prompt).
+    if (authenticatingPassword && (faceState === "scanning" || faceScanStarting)) {
+      runWake()
+      failureMessage = ""
+      pendingPassword = password
+      passwordAttemptHadPassword = true
+      if (passwordPam.active && passwordPam.responseRequired) {
+        passwordAttemptSettled = false
+        passwordPam.respond(password)
+      }
+      return
+    }
+
+    if (authenticatingPassword) return
+
+    // A face scan may have already opened a PAM conversation and fallen through
+    // to the password prompt: answer that conversation directly.
+    if (passwordPam.active && passwordPam.responseRequired) {
+      runWake()
+      failureMessage = ""
+      pendingPassword = password
+      passwordAttemptHadPassword = true
+      authenticatingPassword = true
+      passwordAttemptSettled = false
+      passwordPam.respond(password)
+      return
+    }
 
     runWake()
     pendingPassword = password
+    passwordAttemptHadPassword = true
     failureMessage = ""
     authenticatingPassword = true
-    passwordAttemptSettled = false
+    startPasswordPam()
+  }
 
+  function startPasswordPam() {
+    passwordAttemptSettled = false
     if (!passwordPam.start()) {
       settlePasswordAttempt(false)
       return
     }
+    // Support silent PAM face engines that emit no info message before opening
+    // the camera: if PAM stays busy without asking for a password, enter the
+    // scanning UI automatically after SILENT_SCAN_DELAY_MS.
+    if (faceUnlockAvailable && !passwordPam.responseRequired) {
+      faceScanStartDelayTimer.restart()
+    }
+    Qt.callLater(handlePamMessage)
+  }
 
-    Qt.callLater(respondToPasswordPrompt)
+  function startFaceScan() {
+    if (!lockRequested || !faceUnlockAvailable || authenticatingPassword || faceUnlockPending) return
+    if (!sessionLock.secure) return
+    if (passwordPam.active && !passwordPam.responseRequired) return
+    if (passwordPam.active && passwordPam.responseRequired) abortPendingPasswordPrompt()
+
+    faceAutoStartTimer.stop()
+    failureMessage = ""
+    pendingPassword = ""
+    passwordAttemptHadPassword = false
+    faceScanStarting = true
+    authenticatingPassword = true
+    startPasswordPam()
   }
 
   function respondToPasswordPrompt() {
-    if (!authenticatingPassword || !passwordPam.active || !passwordPam.responseRequired) return
+    if (!passwordPam.active || !passwordPam.responseRequired) return
+    if (pendingPassword.length === 0) return
     passwordPam.respond(pendingPassword)
   }
 
@@ -419,12 +591,27 @@ Item {
   function settlePasswordAttempt(success) {
     if (passwordAttemptSettled) return
     passwordAttemptSettled = true
-    authenticatingPassword = false
+    var hadPassword = passwordAttemptHadPassword
+    passwordAttemptHadPassword = false
     pendingPassword = ""
 
-    if (!lockRequested) return
-    if (success) finishUnlock()
-    else handlePasswordFailure()
+    if (!lockRequested) {
+      authenticatingPassword = false
+      clearFace()
+      return
+    }
+    if (success) {
+      if (faceState === "scanning") {
+        faceScanSucceeded()
+        return
+      }
+      authenticatingPassword = false
+      finishUnlock()
+    } else {
+      authenticatingPassword = false
+      faceScanMissed()
+      if (hadPassword) handlePasswordFailure()
+    }
   }
 
   function handlePasswordFailure() {
@@ -527,6 +714,10 @@ Item {
         sessionLockStabilizeTimer.stop()
         pendingSessionLockTimer.stop()
         root.startFingerprint()
+        if (root.faceAutoStartArmed) {
+          root.faceAutoStartArmed = false
+          faceAutoStartTimer.restart()
+        }
       }
     }
 
@@ -573,8 +764,17 @@ Item {
         inputEnabled: root.lockRequested
         loadBackground: root.locked
         passwordText: root.enteredPassword
+        faceState: root.faceState
+        faceScanStarting: root.faceScanStarting
+        faceUnlockAvailable: root.faceUnlockAvailable
+        facePasswordPrompt: root.facePasswordPrompt
+        faceDropStyle: root.faceDropStyle
         onPasswordTextEdited: function(password) { root.enteredPassword = password }
         onSubmitPassword: function(password) { root.submitPassword(password) }
+        onFaceScanRequested: {
+          root.runWake()
+          root.startFaceScan()
+        }
         onClearFailureRequested: root.failureMessage = ""
         onWakeRequested: root.runWake()
       }
@@ -612,12 +812,19 @@ Item {
       inputEnabled: false
       loadBackground: root.previewVisible
       passwordText: ""
+      faceState: root.faceState
+      faceUnlockAvailable: root.faceUnlockAvailable || root.faceState !== "hidden"
+      facePasswordPrompt: root.facePasswordPrompt
+      faceDropStyle: root.faceDropStyle
     }
 
     MouseArea {
       anchors.fill: parent
       acceptedButtons: Qt.LeftButton | Qt.RightButton
-      onClicked: root.previewVisible = false
+      onClicked: {
+        root.previewVisible = false
+        if (!root.lockRequested) root.faceState = "hidden"
+      }
     }
   }
 
@@ -626,8 +833,8 @@ Item {
     config: "omarchy-lock-password"
     user: root.userName
 
-    onResponseRequiredChanged: root.respondToPasswordPrompt()
-    onPamMessage: root.respondToPasswordPrompt()
+    onResponseRequiredChanged: root.handlePamMessage()
+    onPamMessage: root.handlePamMessage()
 
     onCompleted: function(result) {
       root.settlePasswordAttempt(result === PamResult.Success)
@@ -635,6 +842,56 @@ Item {
 
     onError: function(error) {
       root.settlePasswordAttempt(false)
+    }
+  }
+
+  Timer {
+    id: faceUnlockTimer
+    interval: 260
+    repeat: false
+    onTriggered: {
+      root.authenticatingPassword = false
+      root.faceUnlockPending = false
+      if (!root.lockRequested) {
+        root.clearFace()
+        return
+      }
+      root.finishUnlock()
+    }
+  }
+
+  Timer {
+    id: faceSuccessTimer
+    repeat: false
+    onTriggered: if (root.lockRequested && root.faceState === "scanning") root.showFaceSuccess()
+  }
+
+  Timer {
+    id: faceHideTimer
+    interval: 1000
+    repeat: false
+    onTriggered: if (root.faceState === "failure") root.faceState = "hidden"
+  }
+
+  Timer {
+    id: faceScanStartDelayTimer
+    interval: FaceUnlockModel.SILENT_SCAN_DELAY_MS
+    repeat: false
+    onTriggered: {
+      if (root.lockRequested && root.faceUnlockAvailable && passwordPam.active
+          && !passwordPam.responseRequired && root.faceState !== "scanning") {
+        root.beginFaceScan()
+      }
+    }
+  }
+
+  Timer {
+    id: faceAutoStartTimer
+    interval: 100
+    repeat: false
+    onTriggered: {
+      if (!root.faceAutoStart || root.fingerprintPaused || root.enteredPassword.length > 0) return
+      root.startFaceScan()
     }
   }
 
@@ -909,8 +1166,14 @@ Item {
     path: "/etc/pam.d/omarchy-lock-password"
     watchChanges: true
     printErrors: false
-    onLoaded: root.passwordPamConfigured = true
-    onLoadFailed: root.passwordPamConfigured = false
+    onLoaded: {
+      root.passwordPamText = text()
+      root.passwordPamConfigured = true
+    }
+    onLoadFailed: {
+      root.passwordPamText = ""
+      root.passwordPamConfigured = false
+    }
     onFileChanged: reload()
   }
 
@@ -958,6 +1221,11 @@ Item {
         passwordPam: root.passwordPamConfigured,
         fingerprint: root.fingerprintConfigured,
         fingerprintUnavailable: root.fingerprintUnavailable,
+        faceAvailable: root.faceUnlockAvailable,
+        faceEngine: root.faceEngine,
+        faceAutoStart: root.faceAutoStart,
+        faceDropStyle: root.faceDropStyle,
+        faceState: root.faceState,
         authenticating: root.authenticating,
         lastEvent: root.lastEvent,
         lastEventAt: root.lastEventAt
@@ -973,7 +1241,44 @@ Item {
 
     function hidePreview(): string {
       root.previewVisible = false
+      if (!root.lockRequested) root.faceState = "hidden"
       return "ok"
+    }
+
+    function previewFace(phase: string): string {
+      var next = String(phase || "hidden")
+      if (["hidden", "scanning", "success", "failure"].indexOf(next) < 0) return "unknown phase"
+      root.refreshBackground()
+      root.refreshFingerprintStatus()
+      root.previewVisible = true
+      if (next === "scanning" && root.faceState === "scanning") {
+        root.faceState = "hidden"
+        Qt.callLater(function() { root.faceState = "scanning" })
+      } else {
+        root.faceState = next
+      }
+      return "ok"
+    }
+
+    function faceAutoStart(state: string): string {
+      var next = String(state || "").toLowerCase()
+      if (next === "on" || next === "true") {
+        root.faceAutoStartOverrideSet = true
+        root.faceAutoStartOverride = true
+      } else if (next === "off" || next === "false") {
+        root.faceAutoStartOverrideSet = true
+        root.faceAutoStartOverride = false
+      } else {
+        return "usage: faceAutoStart on|off"
+      }
+      return root.faceAutoStart ? "on" : "off"
+    }
+
+    function faceDropStyle(style: string): string {
+      var next = String(style || "").toLowerCase()
+      if (next !== "subtle" && next !== "top") return "usage: faceDropStyle subtle|top"
+      root.faceDropStyleOverride = next
+      return root.faceDropStyle
     }
   }
 }

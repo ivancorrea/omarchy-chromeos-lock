@@ -24,6 +24,11 @@ Item {
   property bool fingerprintConfigured: false
   property bool fingerprintUnavailable: false
   property bool authenticatingPassword: false
+  property string faceState: "hidden"
+  property bool faceScanStarting: false
+  property bool faceUnlockAvailable: false
+  property bool facePasswordPrompt: false
+  property string faceDropStyle: "subtle"
   property string failureMessage: ""
   property int failedAttempts: 0
   property bool inputEnabled: true
@@ -43,6 +48,12 @@ Item {
   readonly property var uiLocale: Qt.locale(Commons.I18n.formatLocale)
 
   readonly property int avatarSize: 160
+  readonly property int avatarCenterOffsetY: -104
+  // Face-unlock drop-in choreography ("subtle" vs "top").
+  readonly property real faceDropStartScale: faceDropStyle === "top" ? 0.40 : 0.62
+  readonly property real faceDropTravelRatio: faceDropStyle === "top" ? 0.32 : 0.14
+  readonly property real faceDropMaxPx: faceDropStyle === "top" ? 280 : 120
+  readonly property int faceDropDurationMs: faceDropStyle === "top" ? 620 : 500
   readonly property int fieldWidth: 300
   readonly property int fieldHeight: 46
   readonly property int fieldFontSize: 15
@@ -61,7 +72,10 @@ Item {
   readonly property real passwordDotScale: dotMetrics.advanceWidth > 0
     ? Math.min(1, (passwordInput.width - 4) / dotMetrics.advanceWidth)
     : 1
-  readonly property bool showPasswordCursor: inputEnabled && !authenticatingPassword && failureMessage.length === 0
+  readonly property bool faceEvaluating: faceState === "scanning" || faceState === "success"
+  readonly property bool faceVisible: faceState !== "hidden"
+  readonly property bool checkingPassword: authenticatingPassword && !faceEvaluating && !faceScanStarting
+  readonly property bool showPasswordCursor: inputEnabled && !checkingPassword && failureMessage.length === 0
   readonly property bool errorState: failureMessage.length > 0
 
   // Active (password) mode vs ambient mode.
@@ -71,7 +85,9 @@ Item {
   property bool activityArmed: false
   property real pointerStartX: NaN
   property real pointerStartY: NaN
-  readonly property bool podShown: recentActivity || passwordText.length > 0 || authenticatingPassword || errorState
+  readonly property bool showCredentials: (recentActivity || passwordText.length > 0 || errorState || faceState === "failure" || checkingPassword)
+    && (!(faceEvaluating || faceScanStarting) || passwordText.length > 0 || errorState)
+  readonly property bool podShown: showCredentials || faceVisible
 
   readonly property bool video: Util.isVideoPath(root.backgroundPath)
 
@@ -106,6 +122,7 @@ Item {
   readonly property bool useImperial: WeatherModel.shouldUseImperial("", Qt.locale().name, "")
 
   signal submitPassword(string password)
+  signal faceScanRequested()
   signal passwordTextEdited(string password)
   signal clearFailureRequested()
   signal wakeRequested()
@@ -149,7 +166,7 @@ Item {
   function submitCurrent() {
     var submitted = root.passwordText
     root.passwordTextEdited("")
-    if (submitted.length > 0) root.submitPassword(submitted)
+    if (submitted.length > 0 || root.faceUnlockAvailable) root.submitPassword(submitted)
   }
 
   function dropsAutoRepeat(key) {
@@ -242,6 +259,15 @@ Item {
   onInputEnabledChanged: {
     if (inputEnabled) Qt.callLater(forcePasswordFocus)
   }
+  onAuthenticatingPasswordChanged: {
+    if (!authenticatingPassword && inputEnabled) Qt.callLater(forcePasswordFocus)
+  }
+  onPodShownChanged: {
+    if (podShown && inputEnabled) Qt.callLater(forcePasswordFocus)
+  }
+  onFaceStateChanged: {
+    if (faceState !== "scanning" && inputEnabled) Qt.callLater(forcePasswordFocus)
+  }
   onLoadBackgroundChanged: {
     if (loadBackground) {
       resetAmbient()
@@ -258,6 +284,19 @@ Item {
   }
 
   Window.onActiveFocusItemChanged: Qt.callLater(restorePasswordFocus)
+  // Fallback if focus ever lands on root instead of passwordInput (e.g. after
+  // a display wake or compositor focus handoff): wake the screen and restore focus.
+  Keys.onPressed: function(event) {
+    root.wakeRequested()
+    if (root.inputEnabled) root.forcePasswordFocus()
+    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+      root.noteActivity()
+      root.submitCurrent()
+      event.accepted = true
+    } else {
+      root.noteActivity()
+    }
+  }
   Component.onCompleted: {
     resetAmbient()
     syncPasswordText()
@@ -348,15 +387,15 @@ Item {
       blurMax: 64
       blur: root.podShown ? 0.55 : 0.0
       brightness: root.podShown ? -0.12 : 0.0
-      Behavior on blur { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
-      Behavior on brightness { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+      Behavior on blur { NumberAnimation { duration: Style.duration(360); easing.type: Easing.OutCubic } }
+      Behavior on brightness { NumberAnimation { duration: Style.duration(360); easing.type: Easing.OutCubic } }
     }
 
     Rectangle {
       anchors.fill: parent
       color: "black"
       opacity: root.podShown ? 0.28 : 0.0
-      Behavior on opacity { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+      Behavior on opacity { NumberAnimation { duration: Style.duration(360); easing.type: Easing.OutCubic } }
     }
 
     // Soft scrims keep the corner text readable on bright wallpapers.
@@ -480,22 +519,127 @@ Item {
       }
     }
 
-    // ---- Center: avatar, name, password (active mode) ----
-    Column {
+    // ---- Center: avatar, name, password (active mode / face unlock) ----
+    // Keep visible: true even at opacity 0 so passwordInput never loses Qt
+    // activeFocus in ambient mode or after display blanking (opacity 0 skips
+    // rendering while keeping keyboard wake/input alive).
+    Item {
       id: userPod
-      anchors.centerIn: parent
-      anchors.verticalCenterOffset: -40
-      spacing: 18
+      anchors.fill: parent
       opacity: root.podShown ? 1 : 0
       scale: root.podShown ? 1 : 0.97
-      visible: opacity > 0
-      Behavior on opacity { NumberAnimation { duration: Style.duration(root.podShown ? 180 : 140); easing.type: Easing.OutCubic } }
+      Behavior on opacity { NumberAnimation { duration: Style.duration(root.podShown ? 110 : 160); easing.type: Easing.OutCubic } }
       Behavior on scale { NumberAnimation { duration: Style.duration(180); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut } }
 
       Item {
-        anchors.horizontalCenter: parent.horizontalCenter
+        id: avatarContainer
+        anchors.centerIn: parent
+        anchors.verticalCenterOffset: root.avatarCenterOffsetY
         width: root.avatarSize
         height: root.avatarSize
+        z: 2
+
+        property real dropOffsetY: 0
+        property real dropScale: 1.0
+
+        readonly property real dropDistance: root.height > 0
+          ? Math.round(Math.min(root.height * root.faceDropTravelRatio, root.faceDropMaxPx))
+          : root.faceDropMaxPx
+
+        transform: [
+          Translate { y: avatarContainer.dropOffsetY },
+          Scale {
+            origin.x: avatarContainer.width / 2
+            origin.y: avatarContainer.height / 2
+            xScale: avatarContainer.dropScale
+            yScale: avatarContainer.dropScale
+          }
+        ]
+
+        function triggerDropIn() {
+          dropInAnimation.stop()
+          dropResetAnimation.stop()
+          dropOffsetY = -dropDistance
+          dropScale = root.faceDropStartScale
+          dropInAnimation.restart()
+        }
+
+        function settleCentered() {
+          dropInAnimation.stop()
+          if (dropOffsetY !== 0 || dropScale !== 1.0) {
+            dropResetAnimation.restart()
+          }
+        }
+
+        // Hold briefly at the start position while userPod fades in so the
+        // smaller avatar registers first, then glide smoothly down and enlarge.
+        SequentialAnimation {
+          id: dropInAnimation
+
+          PauseAnimation { duration: Style.duration(80) }
+
+          ParallelAnimation {
+            NumberAnimation {
+              target: avatarContainer
+              property: "dropOffsetY"
+              to: 0
+              duration: Style.duration(root.faceDropDurationMs)
+              easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+              target: avatarContainer
+              property: "dropScale"
+              to: 1.0
+              duration: Style.duration(root.faceDropDurationMs)
+              easing.type: Easing.OutCubic
+            }
+          }
+        }
+
+        ParallelAnimation {
+          id: dropResetAnimation
+
+          NumberAnimation {
+            target: avatarContainer
+            property: "dropOffsetY"
+            to: 0
+            duration: Style.duration(240)
+            easing.type: Easing.OutCubic
+          }
+          NumberAnimation {
+            target: avatarContainer
+            property: "dropScale"
+            to: 1.0
+            duration: Style.duration(240)
+            easing.type: Easing.OutCubic
+          }
+        }
+
+        Connections {
+          target: root
+          function onFaceStateChanged() {
+            if (root.faceState === "scanning") {
+              if (credentialsBlock.opacity < 0.25) avatarContainer.triggerDropIn()
+              else avatarContainer.settleCentered()
+            } else if (root.faceState === "hidden") {
+              avatarContainer.settleCentered()
+            }
+          }
+          function onPodShownChanged() {
+            if (!root.podShown) avatarContainer.settleCentered()
+          }
+          function onLoadBackgroundChanged() {
+            if (root.loadBackground && root.faceState === "scanning") {
+              avatarContainer.triggerDropIn()
+            }
+          }
+        }
+
+        Component.onCompleted: {
+          if (root.loadBackground && root.faceState === "scanning") {
+            triggerDropIn()
+          }
+        }
 
         Rectangle {
           anchors.fill: parent
@@ -541,23 +685,357 @@ Item {
           maskThresholdMin: 0.5
           maskSpreadAtMin: 1.0
         }
+
+        // White outline ring over the circular face avatar:
+        // thin white outline at rest, a soft tapered white light shimmer
+        // gliding smoothly around the rim while evaluating, and a crisp
+        // solid white snap + expanding ripple on validation.
+        Item {
+          id: faceRing
+          anchors.fill: parent
+          anchors.margins: -28
+          visible: root.faceUnlockAvailable || root.faceState !== "hidden"
+
+          property real shimmerPhase: 0.0
+          property real shimmerAlpha: 0.0
+          property real solidAlpha: 0.0
+          property real haloAlpha: 0.0
+          property real rippleProgress: 0.0
+          property real rippleAlpha: 0.0
+          property real baseAlpha: root.faceState === "success" ? 0.0 : (root.faceState === "scanning" ? 0.34 : 0.40)
+          property color ringColor: "#ffffff"
+
+          Behavior on baseAlpha {
+            NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic }
+          }
+
+          onShimmerPhaseChanged: ringCanvas.requestPaint()
+          onShimmerAlphaChanged: ringCanvas.requestPaint()
+          onSolidAlphaChanged: ringCanvas.requestPaint()
+          onHaloAlphaChanged: ringCanvas.requestPaint()
+          onRippleProgressChanged: ringCanvas.requestPaint()
+          onRippleAlphaChanged: ringCanvas.requestPaint()
+          onBaseAlphaChanged: ringCanvas.requestPaint()
+          onRingColorChanged: ringCanvas.requestPaint()
+
+          function syncState() {
+            shimmerOrbitAnimation.stop()
+            shimmerFadeInAnimation.stop()
+            successAnimation.stop()
+            failureAnimation.stop()
+            hideAnimation.stop()
+
+            if (root.faceState === "scanning") {
+              ringColor = "#ffffff"
+              shimmerPhase = 0.0
+              solidAlpha = 0.0
+              haloAlpha = 0.0
+              rippleProgress = 0.0
+              rippleAlpha = 0.0
+              shimmerFadeInAnimation.restart()
+              shimmerOrbitAnimation.restart()
+            } else if (root.faceState === "success") {
+              ringColor = "#ffffff"
+              rippleProgress = 0.0
+              rippleAlpha = 0.0
+              successAnimation.restart()
+            } else if (root.faceState === "failure") {
+              rippleAlpha = 0.0
+              failureAnimation.restart()
+            } else {
+              hideAnimation.restart()
+            }
+            ringCanvas.requestPaint()
+          }
+
+          Connections {
+            target: root
+            function onFaceStateChanged() { faceRing.syncState() }
+          }
+
+          Component.onCompleted: syncState()
+
+          NumberAnimation {
+            id: shimmerFadeInAnimation
+            target: faceRing
+            property: "shimmerAlpha"
+            to: 1.0
+            duration: Style.duration(220)
+            easing.type: Easing.OutCubic
+          }
+
+          NumberAnimation {
+            id: shimmerOrbitAnimation
+            target: faceRing
+            property: "shimmerPhase"
+            from: 0.0
+            to: 1.0
+            duration: Style.duration(1450)
+            loops: Animation.Infinite
+            easing.type: Easing.Linear
+          }
+
+          ParallelAnimation {
+            id: successAnimation
+
+            NumberAnimation {
+              target: faceRing
+              property: "shimmerAlpha"
+              to: 0.0
+              duration: Style.duration(100)
+              easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+              target: faceRing
+              property: "solidAlpha"
+              to: 1.0
+              duration: Style.duration(140)
+              easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+              target: faceRing
+              property: "haloAlpha"
+              to: 0.36
+              duration: Style.duration(160)
+              easing.type: Easing.OutCubic
+            }
+            ColorAnimation {
+              target: faceRing
+              property: "ringColor"
+              to: "#ffffff"
+              duration: Style.duration(100)
+              easing.type: Easing.OutCubic
+            }
+
+            // Soft expanding white ripple as the outline snaps solid white.
+            SequentialAnimation {
+              PauseAnimation { duration: Style.duration(35) }
+              ParallelAnimation {
+                NumberAnimation {
+                  target: faceRing
+                  property: "rippleProgress"
+                  from: 0.0
+                  to: 1.0
+                  duration: Style.duration(220)
+                  easing.type: Easing.OutCubic
+                }
+                SequentialAnimation {
+                  NumberAnimation {
+                    target: faceRing
+                    property: "rippleAlpha"
+                    from: 0.0
+                    to: 0.45
+                    duration: Style.duration(45)
+                    easing.type: Easing.OutCubic
+                  }
+                  NumberAnimation {
+                    target: faceRing
+                    property: "rippleAlpha"
+                    to: 0.0
+                    duration: Style.duration(175)
+                    easing.type: Easing.OutCubic
+                  }
+                }
+              }
+            }
+          }
+
+          SequentialAnimation {
+            id: failureAnimation
+
+            ParallelAnimation {
+              NumberAnimation {
+                target: faceRing
+                property: "shimmerAlpha"
+                to: 0.0
+                duration: Style.duration(120)
+                easing.type: Easing.OutCubic
+              }
+              ColorAnimation {
+                target: faceRing
+                property: "ringColor"
+                to: root.errorColor
+                duration: Style.duration(160)
+                easing.type: Easing.OutCubic
+              }
+              NumberAnimation {
+                target: faceRing
+                property: "solidAlpha"
+                to: 1.0
+                duration: Style.duration(160)
+                easing.type: Easing.OutCubic
+              }
+              NumberAnimation {
+                target: faceRing
+                property: "haloAlpha"
+                to: 0.0
+                duration: Style.duration(160)
+                easing.type: Easing.OutCubic
+              }
+            }
+
+            NumberAnimation {
+              target: faceRing
+              property: "solidAlpha"
+              to: 0.0
+              duration: Style.duration(520)
+              easing.type: Easing.OutCubic
+            }
+          }
+
+          ParallelAnimation {
+            id: hideAnimation
+
+            NumberAnimation {
+              target: faceRing
+              property: "shimmerAlpha"
+              to: 0.0
+              duration: Style.duration(180)
+              easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+              target: faceRing
+              property: "solidAlpha"
+              to: 0.0
+              duration: Style.duration(200)
+              easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+              target: faceRing
+              property: "haloAlpha"
+              to: 0.0
+              duration: Style.duration(200)
+              easing.type: Easing.OutCubic
+            }
+            NumberAnimation {
+              target: faceRing
+              property: "rippleAlpha"
+              to: 0.0
+              duration: Style.duration(160)
+              easing.type: Easing.OutCubic
+            }
+          }
+
+          Canvas {
+            id: ringCanvas
+            anchors.fill: parent
+            antialiasing: true
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            onVisibleChanged: if (visible) requestPaint()
+
+            onPaint: {
+              var ctx = getContext("2d")
+              ctx.clearRect(0, 0, width, height)
+              var cx = width / 2
+              var cy = height / 2
+              var r = root.avatarSize / 2 + 1.5
+              if (r <= 0) return
+
+              if (faceRing.baseAlpha > 0.01) {
+                ctx.beginPath()
+                ctx.arc(cx, cy, r, 0, Math.PI * 2, false)
+                ctx.strokeStyle = Qt.rgba(1, 1, 1, faceRing.baseAlpha)
+                ctx.lineWidth = 2.0
+                ctx.stroke()
+              }
+
+              if (faceRing.rippleAlpha > 0.01) {
+                var rr = r + faceRing.rippleProgress * 22
+                ctx.beginPath()
+                ctx.arc(cx, cy, rr, 0, Math.PI * 2, false)
+                ctx.strokeStyle = Qt.rgba(1, 1, 1, faceRing.rippleAlpha)
+                ctx.lineWidth = Math.max(1.0, 2.6 * (1.0 - faceRing.rippleProgress * 0.6))
+                ctx.stroke()
+              }
+
+              if (faceRing.shimmerAlpha > 0.01) {
+                var span = Math.PI * 0.62
+                var steps = 18
+                var centerAngle = -Math.PI / 2 + faceRing.shimmerPhase * Math.PI * 2
+                var startAngle = centerAngle - span / 2
+                var stepAngle = span / steps
+                ctx.lineCap = "round"
+
+                for (var i = 0; i < steps; i++) {
+                  var t = (i + 0.5) / steps
+                  var weight = Math.pow(Math.sin(t * Math.PI), 1.65)
+                  var a0 = startAngle + i * stepAngle
+                  var a1 = a0 + stepAngle * 1.15
+
+                  ctx.beginPath()
+                  ctx.arc(cx, cy, r, a0, a1, false)
+                  ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.22 * weight * faceRing.shimmerAlpha)
+                  ctx.lineWidth = 6.5
+                  ctx.stroke()
+
+                  ctx.beginPath()
+                  ctx.arc(cx, cy, r, a0, a1, false)
+                  ctx.strokeStyle = Qt.rgba(1, 1, 1, 0.92 * weight * faceRing.shimmerAlpha)
+                  ctx.lineWidth = 3.0
+                  ctx.stroke()
+                }
+              }
+
+              if (faceRing.haloAlpha > 0.01) {
+                ctx.beginPath()
+                ctx.arc(cx, cy, r, 0, Math.PI * 2, false)
+                ctx.strokeStyle = Qt.rgba(1, 1, 1, faceRing.haloAlpha)
+                ctx.lineWidth = 6.5
+                ctx.stroke()
+              }
+
+              if (faceRing.solidAlpha > 0.01) {
+                ctx.beginPath()
+                ctx.arc(cx, cy, r, 0, Math.PI * 2, false)
+                ctx.strokeStyle = Qt.rgba(faceRing.ringColor.r, faceRing.ringColor.g, faceRing.ringColor.b, faceRing.solidAlpha)
+                ctx.lineWidth = 3.5
+                ctx.stroke()
+              }
+            }
+          }
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          enabled: root.podShown && root.inputEnabled && root.faceUnlockAvailable && !root.authenticatingPassword
+          cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+          onClicked: {
+            root.noteActivity()
+            root.faceScanRequested()
+            root.forcePasswordFocus()
+          }
+        }
       }
 
-      Text {
-        textFormat: Text.PlainText
+      Column {
+        id: credentialsBlock
+        anchors.top: avatarContainer.bottom
+        anchors.topMargin: 18
         anchors.horizontalCenter: parent.horizontalCenter
-        text: root.displayName
-        color: root.glassText
-        font.family: Style.font.family
-        font.pixelSize: 22
-        font.weight: Font.Medium
-      }
+        spacing: 18
+        opacity: root.showCredentials ? 1 : 0
+        transform: Translate {
+          y: root.showCredentials ? 0 : 12
+          Behavior on y { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+        }
+        Behavior on opacity { NumberAnimation { duration: Style.duration(root.showCredentials ? 220 : 140); easing.type: Easing.OutCubic } }
 
-      Item { width: 1; height: 2 }
+        Text {
+          textFormat: Text.PlainText
+          anchors.horizontalCenter: parent.horizontalCenter
+          text: root.displayName
+          color: root.glassText
+          font.family: Style.font.family
+          font.pixelSize: 22
+          font.weight: Font.Medium
+        }
 
-      Row {
-        anchors.horizontalCenter: parent.horizontalCenter
-        spacing: 10
+        Item { width: 1; height: 2 }
+
+        Row {
+          anchors.horizontalCenter: parent.horizontalCenter
+          spacing: 10
 
         Rectangle {
           id: inputField
@@ -578,8 +1056,11 @@ Item {
             horizontalAlignment: TextInput.AlignLeft
             activeFocusOnPress: true
             clip: true
-            enabled: root.inputEnabled && !root.authenticatingPassword
-            readOnly: root.authenticatingPassword
+            // Keep enabled while inputEnabled is true so Qt never drops keyboard
+            // focus during a face scan or password check; readOnly blocks edits
+            // while a typed password is being verified.
+            enabled: root.inputEnabled
+            readOnly: root.checkingPassword
             echoMode: TextInput.Password
             passwordCharacter: "●"
             passwordMaskDelay: 0
@@ -607,8 +1088,20 @@ Item {
             // Middle-click pastes the primary selection; swallow it.
             MouseArea {
               anchors.fill: parent
+              enabled: root.showCredentials
               acceptedButtons: Qt.MiddleButton
               onPressed: function(mouse) { mouse.accepted = true }
+            }
+
+            // Clicking over the hidden field in ambient/scanning mode wakes and
+            // reveals the view instead of silently swallowing the click.
+            MouseArea {
+              anchors.fill: parent
+              enabled: !root.showCredentials
+              onClicked: {
+                root.noteActivity()
+                root.forcePasswordFocus()
+              }
             }
 
             Keys.onPressed: function(event) {
@@ -644,7 +1137,7 @@ Item {
             textFormat: Text.PlainText
             anchors.fill: passwordInput
             anchors.leftMargin: 2
-            text: root.authenticatingPassword ? Commons.I18n.t("lock.checking") : root.placeholderText
+            text: root.checkingPassword ? Commons.I18n.t("lock.checking") : root.placeholderText
             visible: passwordInput.text.length === 0
             color: root.glassTextDim
             font.family: Style.font.family
@@ -673,7 +1166,7 @@ Item {
           width: root.fieldHeight
           height: root.fieldHeight
           radius: width / 2
-          readonly property bool active: passwordInput.text.length > 0 && !root.authenticatingPassword
+          readonly property bool active: passwordInput.text.length > 0 && !root.checkingPassword
           color: active ? (submitMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.15) : Commons.Color.accent)
                         : (submitMouse.containsMouse ? root.glassHover : root.glass)
 
@@ -689,39 +1182,41 @@ Item {
           MouseArea {
             id: submitMouse
             anchors.fill: parent
+            enabled: root.showCredentials
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: {
               root.noteActivity()
-              if (submitButton.active) root.submitCurrent()
+              if (submitButton.active || (root.faceUnlockAvailable && !root.authenticatingPassword)) root.submitCurrent()
               root.forcePasswordFocus()
             }
           }
         }
       }
 
-      Text {
-        objectName: "lockFailureMessage"
-        textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: root.fieldWidth + root.fieldHeight + 10
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-        visible: text.length > 0
-        text: root.errorState
-          ? root.failureMessage
-          : ((root.fingerprintConfigured && root.fingerprintUnavailable) ? Commons.I18n.t("lock.fingerprintUnavailable") : "")
-        // White with a soft shadow stays readable on any wallpaper.
-        color: "white"
-        font.family: Style.font.family
-        font.pixelSize: 13
-        layer.enabled: visible
-        layer.effect: MultiEffect {
-          shadowEnabled: true
-          shadowColor: "#b0000000"
-          shadowBlur: 0.4
-          shadowVerticalOffset: 1
-          shadowHorizontalOffset: 0
+        Text {
+          objectName: "lockFailureMessage"
+          textFormat: Text.PlainText
+          anchors.horizontalCenter: parent.horizontalCenter
+          width: root.fieldWidth + root.fieldHeight + 10
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          visible: text.length > 0
+          text: root.errorState
+            ? root.failureMessage
+            : ((root.fingerprintConfigured && root.fingerprintUnavailable) ? Commons.I18n.t("lock.fingerprintUnavailable") : "")
+          // White with a soft shadow stays readable on any wallpaper.
+          color: "white"
+          font.family: Style.font.family
+          font.pixelSize: 13
+          layer.enabled: visible
+          layer.effect: MultiEffect {
+            shadowEnabled: true
+            shadowColor: "#b0000000"
+            shadowBlur: 0.4
+            shadowVerticalOffset: 1
+            shadowHorizontalOffset: 0
+          }
         }
       }
     }
