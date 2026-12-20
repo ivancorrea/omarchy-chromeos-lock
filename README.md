@@ -115,12 +115,13 @@ test -e /etc/pam.d/omarchy-lock-face || printf '%s\n' '#%PAM-1.0' \
 sudo facelock pam add --service omarchy-lock-face --no-confirm
 ```
 
-To undo it, turn the option off, then remove the PAM service:
+To undo it, turn the option off, then take Facelock out of the PAM service:
 
 ```bash
 sudo facelock pam remove --service omarchy-lock-face --if-present --no-confirm
-sudo rm /etc/pam.d/omarchy-lock-face
 ```
+
+Setup creates `/etc/pam.d/omarchy-lock-face` only when it is missing. If it created it, the file is now just the three lines above, and you can delete it with `sudo rm /etc/pam.d/omarchy-lock-face`. If the file was there before, keep it.
 
 ### Allowing an ordinary camera
 
@@ -139,6 +140,21 @@ require_ir = false
 Facelock checks the file when you save and restarts its daemon. Raising `threshold` under `[recognition]` (0.80 by default, for example to 0.85) makes a photo less likely to pass. Test with `sudo facelock test`; a photo of you should not match.
 
 To go back, set `require_ir = true` the same way. Removing the plugin does not do this for you.
+
+### Improving recognition
+
+Facelock compares your face with every model enrolled for you and keeps the best match. When your face stops passing in some light, such as evening light, a lamp, or only the glow of the screen, enroll one more model in that light rather than lowering `threshold`:
+
+```bash
+sudo facelock list                    # the models you already have, by label
+sudo facelock enroll -l evening       # a new label adds a model; an existing one replaces it
+sudo facelock test                    # which model matched, and how closely
+```
+
+- Enroll where you use the computer: same seat, distance and screen angle, in the light that fails.
+- `facelock test` right after enrolling runs in the same light, so it looks better than it will later. Lock the screen to try it for real.
+- Each attempt on the lock screen is logged with its similarity: `journalctl -u facelock-daemon | grep similarity`. Matches just above `threshold` mean another model would help.
+- A lower `threshold` also lets a photo pass more easily, especially on an ordinary camera. Raise it back if you lowered it to get through a bad light.
 
 ### Weather and network access
 
