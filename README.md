@@ -34,6 +34,15 @@ omarchy plugin disable ivancorrea.chromeos-lock
 
 Disabling or removing the plugin turns `omarchy.lock` back on.
 
+### Updating
+
+```bash
+omarchy plugin update ivancorrea.chromeos-lock
+omarchy restart shell
+```
+
+The update shows what changed and asks before applying it. Restart the shell afterwards, while the screen is unlocked: the lock stays loaded, so reloading plugins does not pick up every change. Your settings in `shell.json` are kept. Coming from 1.0, face unlock stays off and the [settings button](#settings) is not on the bar until you put it there.
+
 Preview it without locking with `omarchy-shell lock preview`. Click to close the preview.
 
 To set your photo, save a square image as `~/.face`.
