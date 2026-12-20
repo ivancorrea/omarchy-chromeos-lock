@@ -89,7 +89,7 @@ This is a convenience, not extra security. On an ordinary camera, someone with a
 
 Open the settings button. Until Facelock is ready, it lists the steps and marks each one done as it finds it done, so a step already taken is skipped:
 
-<img src="screenshots/setup-en.png" width="368" alt="The setup steps in the settings: three done, enrolling your face next, then connecting to the lock screen">
+<img src="screenshots/face-steps-en.png" width="368" alt="The setup steps in the settings: three done, enrolling your face next, then connecting to the lock screen">
 
 | Step | What it runs |
 |---|---|
