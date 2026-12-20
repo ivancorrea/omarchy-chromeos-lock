@@ -11,7 +11,7 @@
   "settings.title": "Lock screen",
   "settings.weather": "Weather",
   "settings.weatherDescription": "Fetches current conditions from Open-Meteo when locking and every 15 minutes.",
-  "settings.keepScreenOnAC": "Keep the screen on when plugged in",
+  "settings.keepScreenOnAC": "Screen on when plugged in",
   "settings.keepScreenOnACDescription": "On battery the screen turns off a few seconds after locking.",
   "settings.faceSection": "Face unlock",
   "settings.faceUnlock": "Unlock with my face",

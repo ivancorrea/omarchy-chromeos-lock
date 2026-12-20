@@ -11,7 +11,7 @@
   "settings.title": "Pantalla de bloqueo",
   "settings.weather": "Tiempo",
   "settings.weatherDescription": "Consulta Open-Meteo al bloquear y cada 15 minutos.",
-  "settings.keepScreenOnAC": "Pantalla encendida con el cargador",
+  "settings.keepScreenOnAC": "Pantalla encendida al cargar",
   "settings.keepScreenOnACDescription": "Con batería la pantalla se apaga unos segundos después de bloquear.",
   "settings.faceSection": "Desbloqueo facial",
   "settings.faceUnlock": "Desbloquear con mi rostro",

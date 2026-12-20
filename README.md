@@ -46,7 +46,9 @@ The plugin also brings a small bar button (a face icon) that opens its settings:
 omarchy bar put ivancorrea.chromeos-lock --after omarchy.indicators
 ```
 
-The button only edits `shell.json`. The options below can also be set by hand.
+<img src="screenshots/settings-en.png" width="368" alt="Lock screen settings: weather, screen on when plugged in, unlock with my face, and a home Wi-Fi network">
+
+Its switches and the home network list only edit `shell.json`, so the options below can also be set by hand. Until Facelock is ready, it walks you through setting it up instead (see [Setup](#setup)).
 
 ## Options
 
@@ -67,6 +69,8 @@ Options go on the plugin's entry in `~/.config/omarchy/shell.json`: the one in t
 
 Face unlock is off by default and the password always works. With it on:
 
+![The password field checking your face, with a note that a camera without infrared unlocks only on a home network](screenshots/face-en.jpg)
+
 - The camera stays off until you press a key on the lock screen. The password field then says it is checking your face, and the camera looks for a few seconds. Moving the mouse shows the field without turning the camera on.
 - If your face is not recognized, type your password, or press Enter on the empty field to try again. After three misses only the password works until the next lock.
 - After the computer sleeps or hibernates while locked, only the password works.
@@ -84,6 +88,8 @@ This is a convenience, not extra security. On an ordinary camera, someone with a
 ### Setup
 
 Open the settings button. Until Facelock is ready, it lists the steps and marks each one done as it finds it done, so a step already taken is skipped:
+
+<img src="screenshots/setup-en.png" width="368" alt="The setup steps in the settings: three done, enrolling your face next, then connecting to the lock screen">
 
 | Step | What it runs |
 |---|---|
