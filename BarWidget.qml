@@ -35,7 +35,6 @@ BarWidget {
   property bool faceEnrolled: false
   property bool facePam: false
   property bool infrared: true
-  property real threshold: FaceModel.DEFAULT_THRESHOLD
   // true, false, or null when the probe could not list camera formats.
   property var irCamera: null
   property var currentMacs: []
@@ -63,12 +62,6 @@ BarWidget {
   property bool waitingForInstall: false
 
   readonly property string preparePlan: "exec facelock setup --non-interactive --no-pam --systemd --no-enroll"
-  readonly property string cameraPlan: "set -e\n"
-    + "f=/etc/facelock/config.toml\n"
-    + "sed -i -E '/^\\[security\\]/,/^\\[/ s/^[[:space:]]*#?[[:space:]]*require_ir[[:space:]]*=.*/require_ir = false/' \"$f\"\n"
-    + "grep -Eq '^require_ir = false$' \"$f\" || { echo 'No require_ir setting under [security] in '\"$f\" >&2; exit 3; }\n"
-  readonly property string thresholdPlan: "sed -i -E '/^\\[recognition\\]/,/^\\[/ s/^[[:space:]]*#?[[:space:]]*threshold[[:space:]]*=.*/threshold = 0.85/' \"$f\"\n"
-  readonly property string restartPlan: "systemctl try-restart facelock-daemon\n"
   // pkexec names the calling user in PKEXEC_UID.
   readonly property string enrollPlan: "exec facelock enroll --user \"$(id -nu \"$PKEXEC_UID\")\" --skip-setup-check"
   readonly property string pamPlan: "set -e\n"
@@ -81,8 +74,6 @@ BarWidget {
 
   function stepScript(id) {
     if (id === "prepare") return preparePlan
-    if (id === "camera")
-      return cameraPlan + (threshold < FaceModel.RGB_THRESHOLD ? thresholdPlan : "") + restartPlan
     if (id === "enroll") return enrollPlan
     if (id === "pam") return pamPlan
     return ""
@@ -95,6 +86,12 @@ BarWidget {
     if (id === "install") {
       waitingForInstall = true
       if (root.bar) root.bar.run("omarchy-launch-floating-terminal-with-presentation yay -S --needed facelock-bin")
+      return
+    }
+    // Allowing an ordinary camera changes Facelock for every service that
+    // uses it, so that stays the user's own edit: this only looks again.
+    if (id === "camera") {
+      if (!probeProc.running) probeProc.running = true
       return
     }
     var script = stepScript(id)
@@ -124,7 +121,6 @@ BarWidget {
   function stepTitle(id) { return strings.t("setup." + id + ".title") }
   function stepDescription(id) {
     if (id === "install" && waitingForInstall && !facelockInstalled) return strings.t("setup.install.waiting")
-    if (id === "camera" && irCamera === null) return strings.t("setup.camera.unknown")
     if (id === "enroll" && runningStep === "enroll") return strings.t("setup.enroll.running")
     return strings.t("setup." + id + ".description")
   }
@@ -169,7 +165,6 @@ BarWidget {
     facePam = flags.indexOf("pam") !== -1
     irCamera = flags.indexOf("camknown") === -1 ? null : flags.indexOf("ircam") !== -1
     infrared = FaceModel.parseRequireIr(parts[1] || "")
-    threshold = FaceModel.parseThreshold(parts[1] || "")
     if (facelockInstalled) waitingForInstall = false
     currentMacs = FaceModel.gatewayMacs(parts[2] || "", parts[3] || "")
     currentName = FaceModel.parseSsid(parts[4] || "")

@@ -85,6 +85,8 @@ Facelock refuses ordinary (RGB) cameras unless `require_ir = false` is set in `/
 
 This is a convenience, not extra security. On an ordinary camera, someone with a good photo or video of you, on your home network, could unlock it.
 
+`require_ir` is Facelock's setting, not this plugin's, so the plugin never changes it. It applies to every service connected to Facelock (`sudo`, polkit, a login manager), and the home-network rule protects only this lock screen: those other services would accept an ordinary camera anywhere. Removing the plugin leaves the setting as you left it. See [Allowing an ordinary camera](#allowing-an-ordinary-camera).
+
 ### Setup
 
 Open the settings button. Until Facelock is ready, it lists the steps and marks each one done as it finds it done, so a step already taken is skipped:
@@ -95,13 +97,13 @@ Open the settings button. Until Facelock is ready, it lists the steps and marks 
 |---|---|
 | Install Facelock | Opens Omarchy's floating terminal with `yay -S --needed facelock-bin`. You review and confirm the install there. |
 | Prepare Facelock | `facelock setup --non-interactive --no-pam --systemd --no-enroll`: downloads the models, sets up the key that protects face data, and enables the daemon. |
-| Allow an ordinary camera | Shown unless an infrared camera is found (with `v4l2-ctl`, when installed). Sets `require_ir = false` under `[security]` and, when lower, `threshold = 0.85` under `[recognition]` in `/etc/facelock/config.toml`, then restarts the daemon. |
+| Ordinary camera | Shown when `v4l2-ctl` finds no infrared camera and Facelock still requires one. It runs nothing: it points here, and is marked done once you have [allowed an ordinary camera](#allowing-an-ordinary-camera) yourself. |
 | Enroll your face | `facelock enroll` for your user. Look at the camera. |
 | Connect to the lock screen | Creates `/etc/pam.d/omarchy-lock-face` when it is missing, then `facelock pam add --service omarchy-lock-face`. The service ends in `pam_deny.so`, so nothing but a recognized face passes it. This follows Facelock's integration guide and does not touch `sudo`, polkit or the password lock service. |
 
-Every step but the install runs through `pkexec`, so the system's own polkit dialog asks for your password; the plugin never sees it. Each command is a fixed string in `BarWidget.qml`: no setting, network value or probe output reaches it. Then turn on **Unlock with my face** and, with an ordinary camera, add your home network.
+The ordinary-camera step only looks again. Every other step but the install runs through `pkexec`, so the system's own polkit dialog asks for your password; the plugin never sees it. Each command is a fixed string in `BarWidget.qml`: no setting, network value or probe output reaches it. Then turn on **Unlock with my face** and, with an ordinary camera, add your home network.
 
-To do the same by hand:
+To do the same by hand (with an ordinary camera, first see [Allowing an ordinary camera](#allowing-an-ordinary-camera)):
 
 ```bash
 yay -S facelock-bin
@@ -113,14 +115,30 @@ test -e /etc/pam.d/omarchy-lock-face || printf '%s\n' '#%PAM-1.0' \
 sudo facelock pam add --service omarchy-lock-face --no-confirm
 ```
 
-For an ordinary camera, first set `require_ir = false` under `[security]` in `/etc/facelock/config.toml`. Test with `sudo facelock test`; a photo of you should not match. Raising `threshold` under `[recognition]` (0.80 by default) makes a photo less likely to pass.
-
 To undo it, turn the option off, then remove the PAM service:
 
 ```bash
 sudo facelock pam remove --service omarchy-lock-face --if-present --no-confirm
 sudo rm /etc/pam.d/omarchy-lock-face
 ```
+
+### Allowing an ordinary camera
+
+This changes Facelock for every service that uses it, which is why the plugin leaves it to you. First see which services those are:
+
+```bash
+facelock pam status --all
+```
+
+If any besides `omarchy-lock-face` is listed, an ordinary camera would unlock it too, on any network. Only go on if you accept that, or remove Facelock from those services first. Then run `sudo facelock config edit` and set, under `[security]`:
+
+```toml
+require_ir = false
+```
+
+Facelock checks the file when you save and restarts its daemon. Raising `threshold` under `[recognition]` (0.80 by default, for example to 0.85) makes a photo less likely to pass. Test with `sudo facelock test`; a photo of you should not match.
+
+To go back, set `require_ir = true` the same way. Removing the plugin does not do this for you.
 
 ### Weather and network access
 

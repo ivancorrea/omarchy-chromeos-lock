@@ -115,36 +115,17 @@ function blockReason(state) {
   return ""
 }
 
-// `threshold` under [recognition]; Facelock's default when it is unset.
-var DEFAULT_THRESHOLD = 0.80
-// The similarity an ordinary camera asks for once allowed.
-var RGB_THRESHOLD = 0.85
-
-function parseThreshold(tomlText) {
-  var lines = String(tomlText || "").split("\n")
-  var section = ""
-  var threshold = DEFAULT_THRESHOLD
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i].replace(/#.*$/, "").trim()
-    if (line.length === 0) continue
-    var header = /^\[([^\]]+)\]$/.exec(line)
-    if (header) { section = header[1].trim(); continue }
-    if (section !== "recognition") continue
-    var pair = /^threshold\s*=\s*([0-9]*\.?[0-9]+)$/.exec(line)
-    if (pair) threshold = Number(pair[1])
-  }
-  return threshold
-}
-
 // The setup assistant's steps, in order. `irCamera` is true, false, or null
-// when the probe could not tell. The camera step appears unless an infrared
-// camera was seen, and is done once Facelock accepts an ordinary camera.
+// when the probe could not tell. The camera step appears only for a camera
+// known to lack infrared, and is done once Facelock accepts an ordinary
+// camera. It explains rather than acts: `require_ir` is Facelock's, shared by
+// every service that uses it, so the plugin never changes it.
 function setupSteps(state) {
   var steps = [
     { id: "install", done: !!state.installed },
     { id: "prepare", done: !!(state.installed && state.setupDone && state.daemonEnabled) }
   ]
-  if (state.irCamera !== true) steps.push({ id: "camera", done: !!(state.installed && !state.requireIr) })
+  if (state.irCamera === false) steps.push({ id: "camera", done: !!(state.installed && !state.requireIr) })
   steps.push({ id: "enroll", done: !!(state.installed && state.enrolled) })
   steps.push({ id: "pam", done: !!(state.installed && state.pam) })
   var current = -1
@@ -178,10 +159,7 @@ if (typeof module !== "undefined") {
     MAX_FAILURES: MAX_FAILURES,
     GUARD_TIMEOUT_MS: GUARD_TIMEOUT_MS,
     MAX_TRUSTED_NETWORKS: MAX_TRUSTED_NETWORKS,
-    DEFAULT_THRESHOLD: DEFAULT_THRESHOLD,
-    RGB_THRESHOLD: RGB_THRESHOLD,
     parseRequireIr: parseRequireIr,
-    parseThreshold: parseThreshold,
     setupSteps: setupSteps,
     setupComplete: setupComplete,
     lastLine: lastLine,
