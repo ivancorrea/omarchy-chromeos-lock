@@ -33,8 +33,27 @@ Item {
   // Fetches current conditions from Open-Meteo every 15 minutes and on lock.
   // Turned off with "weather": false on the plugin's entry in shell.json.
   property bool weatherEnabled: true
+  // Face unlock: "" (nothing to say), "validating", "failed", "attempts",
+  // "slept" or "away". See Service.qml.
+  property string faceStatus: ""
+  property bool faceInfrared: true
+  // One face check per reveal of the password field, started by a key.
+  property bool faceAskedThisReveal: false
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  readonly property string faceMessage: {
+    switch (faceStatus) {
+      case "validating": return strings.t("face.validating")
+      case "failed": return strings.t("face.failed")
+      case "attempts": return strings.t("face.attempts")
+      case "slept": return strings.t("face.slept")
+      case "away": return strings.t("face.away")
+    }
+    return ""
+  }
+  // While validating the message stays up; the others give way to typing.
+  readonly property bool showFaceMessage: faceMessage.length > 0 && (faceStatus === "validating" || passwordText.length === 0)
 
   readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
   readonly property string displayName: userName.length > 0 ? userName.charAt(0).toUpperCase() + userName.slice(1) : ""
@@ -71,7 +90,7 @@ Item {
   property bool activityArmed: false
   property real pointerStartX: NaN
   property real pointerStartY: NaN
-  readonly property bool podShown: recentActivity || passwordText.length > 0 || authenticatingPassword || errorState
+  readonly property bool podShown: recentActivity || passwordText.length > 0 || authenticatingPassword || errorState || faceStatus === "validating"
 
   readonly property bool video: Util.isVideoPath(root.backgroundPath)
 
@@ -109,6 +128,35 @@ Item {
   signal passwordTextEdited(string password)
   signal clearFailureRequested()
   signal wakeRequested()
+  signal faceRequested()
+  signal faceStatusClearRequested()
+
+  // A key, not the pointer, turns the camera on: a bumped mouse shows the
+  // password field without it.
+  function noteKeyForFace() {
+    if (!inputEnabled || !activityArmed || faceAskedThisReveal) return
+    faceAskedThisReveal = true
+    root.faceRequested()
+  }
+
+  onPodShownChanged: {
+    if (podShown) return
+    faceAskedThisReveal = false
+    // Clearing the status feeds back into podShown: do it after this change.
+    Qt.callLater(clearHiddenFaceStatus)
+  }
+
+  // A face check can outlast the activity window: keep the field and its
+  // answer on screen for a full window once the check starts or ends.
+  onFaceStatusChanged: {
+    if (faceStatus === "" || !inputEnabled || !activityArmed) return
+    recentActivity = true
+    idleTimer.restart()
+  }
+
+  function clearHiddenFaceStatus() {
+    if (!podShown) root.faceStatusClearRequested()
+  }
 
   function resetAmbient() {
     recentActivity = false
@@ -150,6 +198,8 @@ Item {
     var submitted = root.passwordText
     root.passwordTextEdited("")
     if (submitted.length > 0) root.submitPassword(submitted)
+    // Enter on an empty field looks for the face again.
+    else if (inputEnabled) root.faceRequested()
   }
 
   function dropsAutoRepeat(key) {
@@ -613,6 +663,7 @@ Item {
 
             Keys.onPressed: function(event) {
               root.noteActivity()
+              root.noteKeyForFace()
               if (event.isAutoRepeat && root.dropsAutoRepeat(event.key)) {
                 event.accepted = true
                 return
@@ -700,28 +751,58 @@ Item {
         }
       }
 
-      Text {
-        objectName: "lockFailureMessage"
-        textFormat: Text.PlainText
+      Column {
         anchors.horizontalCenter: parent.horizontalCenter
-        width: root.fieldWidth + root.fieldHeight + 10
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-        visible: text.length > 0
-        text: root.errorState
-          ? root.failureMessage
-          : ((root.fingerprintConfigured && root.fingerprintUnavailable) ? Commons.I18n.t("lock.fingerprintUnavailable") : "")
-        // White with a soft shadow stays readable on any wallpaper.
-        color: "white"
-        font.family: Style.font.family
-        font.pixelSize: 13
-        layer.enabled: visible
-        layer.effect: MultiEffect {
-          shadowEnabled: true
-          shadowColor: "#b0000000"
-          shadowBlur: 0.4
-          shadowVerticalOffset: 1
-          shadowHorizontalOffset: 0
+        spacing: 4
+
+        Text {
+          objectName: "lockFailureMessage"
+          textFormat: Text.PlainText
+          anchors.horizontalCenter: parent.horizontalCenter
+          width: root.fieldWidth + root.fieldHeight + 10
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          visible: text.length > 0
+          text: root.errorState
+            ? root.failureMessage
+            : (root.showFaceMessage
+              ? root.faceMessage
+              : ((root.fingerprintConfigured && root.fingerprintUnavailable) ? Commons.I18n.t("lock.fingerprintUnavailable") : ""))
+          // White with a soft shadow stays readable on any wallpaper.
+          color: "white"
+          font.family: Style.font.family
+          font.pixelSize: 13
+          layer.enabled: visible
+          layer.effect: MultiEffect {
+            shadowEnabled: true
+            shadowColor: "#b0000000"
+            shadowBlur: 0.4
+            shadowVerticalOffset: 1
+            shadowHorizontalOffset: 0
+          }
+        }
+
+        // An ordinary camera can be fooled by a good photo, so say so while it looks.
+        Text {
+          objectName: "lockFaceCameraNote"
+          textFormat: Text.PlainText
+          anchors.horizontalCenter: parent.horizontalCenter
+          width: root.fieldWidth + root.fieldHeight + 10
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          visible: !root.errorState && root.faceStatus === "validating" && !root.faceInfrared
+          text: strings.t("face.noInfrared")
+          color: root.glassTextDim
+          font.family: Style.font.family
+          font.pixelSize: 12
+          layer.enabled: visible
+          layer.effect: MultiEffect {
+            shadowEnabled: true
+            shadowColor: "#b0000000"
+            shadowBlur: 0.4
+            shadowVerticalOffset: 1
+            shadowHorizontalOffset: 0
+          }
         }
       }
     }

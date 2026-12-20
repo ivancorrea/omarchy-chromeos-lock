@@ -7,6 +7,8 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import "FingerprintModel.js" as FingerprintModel
+import "FaceModel.js" as FaceModel
+import "SettingsModel.js" as SettingsModel
 
 Item {
   id: root
@@ -19,7 +21,8 @@ Item {
   readonly property string userName: Quickshell.env("USER") || Quickshell.env("LOGNAME")
   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
 
-  // Options live inline on this plugin's entry in ~/.config/omarchy/shell.json:
+  // Options live inline on this plugin's entries in ~/.config/omarchy/shell.json
+  // (the plugins list, and the bar entry once its button is on the bar):
   //   { "id": "ivancorrea.chromeos-lock", "weather": true, "keepScreenOnAC": true }
   readonly property string pluginId: "ivancorrea.chromeos-lock"
   property var pluginSettings: ({})
@@ -28,18 +31,13 @@ Item {
   property bool pluginSettingsLoaded: false
   readonly property bool weatherEnabled: pluginSettingsLoaded && pluginSettings.weather !== false
   readonly property bool keepScreenOnAC: pluginSettings.keepScreenOnAC !== false
+  // Face unlock is off unless turned on in shell.json.
+  readonly property bool faceUnlockEnabled: pluginSettingsLoaded && pluginSettings.faceUnlock === true
+  readonly property var faceTrustedNetworks: FaceModel.normalizeTrustedNetworks(pluginSettings.faceTrustedNetworks)
 
   function readPluginSettings(raw) {
-    var next = {}
-    try {
-      var config = JSON.parse(raw)
-      var entries = config && Array.isArray(config.plugins) ? config.plugins : []
-      for (var i = 0; i < entries.length; i++) {
-        if (entries[i] && entries[i].id === pluginId) { next = entries[i]; break }
-      }
-    } catch (e) {
-      return
-    }
+    var next = SettingsModel.readSettings(raw, pluginId)
+    if (next === null) return
     pluginSettings = next
     pluginSettingsLoaded = true
   }
@@ -80,6 +78,24 @@ Item {
   property int fingerprintRetryBackoffMs: 0
   // Outputs the lock last saw, so only a display arriving counts as a wake.
   property int knownScreenCount: 0
+  // Face unlock goes through Facelock's PAM module on the omarchy-lock-face
+  // service. The camera only runs for an attempt, which a key press starts.
+  property bool facePamConfigured: false
+  property bool faceEnrolled: false
+  // Facelock matches only through an infrared camera unless its config says
+  // require_ir = false; only then does the trusted-network rule apply.
+  property bool faceInfrared: true
+  property bool faceAuthenticating: false
+  property bool faceAttemptSettled: true
+  property double faceAttemptStartedMs: 0
+  property int faceFailures: 0
+  // Set when the computer sleeps or hibernates while locked; only the
+  // password unlocks until the next lock.
+  property bool faceSleptSinceLock: false
+  // What the lock tells the user: "" (nothing), "validating", "failed", or a
+  // reason face unlock is not offered ("slept", "attempts", "away").
+  property string faceStatus: ""
+  readonly property bool faceReady: faceUnlockEnabled && facePamConfigured && faceEnrolled
   property bool previewVisible: false
   property string enteredPassword: ""
   property string pendingPassword: ""
@@ -105,7 +121,7 @@ Item {
   function currentlyLocked() {
     return lockRequested || sessionLock.locked || sessionLock.secure
   }
-  readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
+  readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating || faceAuthenticating
   // A prompt clears the unavailable notice before the attempt finishes.
   readonly property bool fingerprintUnavailable: FingerprintModel.isUnavailable(fingerprintProbeStreak) || (fingerprintConfigured && (!fingerprintAttemptReachedDevice || fingerprintAttemptFastError) && FingerprintModel.isUnavailable(fingerprintUnreachedStreak))
 
@@ -247,6 +263,121 @@ Item {
     fingerprintResumeTimer.stop()
     if (passwordPam.active) passwordPam.abort()
     if (fingerprintPam.active) fingerprintPam.abort()
+    resetFaceState()
+  }
+
+  function resetFaceState() {
+    if (facePam.active) facePam.abort()
+    faceGuardTimer.stop()
+    faceAuthenticating = false
+    faceAttemptSettled = true
+    faceFailures = 0
+    faceSleptSinceLock = false
+    faceStatus = ""
+  }
+
+  function refreshFaceStatus() {
+    if (faceUnlockEnabled && !faceEnrolledProc.running) faceEnrolledProc.running = true
+  }
+
+  function faceBlockReason(trusted) {
+    return FaceModel.blockReason({
+      enabled: faceUnlockEnabled,
+      configured: facePamConfigured,
+      enrolled: faceEnrolled,
+      slept: faceSleptSinceLock,
+      failures: faceFailures,
+      infrared: faceInfrared,
+      trusted: trusted
+    })
+  }
+
+  // A key press on the lock asks for a face once per reveal of the password
+  // field; Enter on an empty field asks again.
+  function requestFace() {
+    if (!lockRequested || !sessionLock.secure) return
+    if (faceAuthenticating || faceNetworkProc.running) return
+    // The trusted-network answer comes from a probe; everything else first.
+    var reason = faceBlockReason(true)
+    if (reason !== "") {
+      faceStatus = reason === "off" ? "" : reason
+      return
+    }
+    if (faceInfrared) startFacePam()
+    else faceNetworkProc.running = true
+  }
+
+  function applyFaceNetwork(text) {
+    if (!lockRequested || faceAuthenticating) return
+    var parts = String(text || "").split("\n---\n")
+    var macs = FaceModel.gatewayMacs(parts[0], parts.length > 1 ? parts[1] : "")
+    var reason = faceBlockReason(FaceModel.isTrusted(macs, faceTrustedNetworks))
+    if (reason !== "") {
+      faceStatus = reason === "off" ? "" : reason
+      if (reason === "away") logEvent("face-blocked: away")
+      return
+    }
+    startFacePam()
+  }
+
+  function startFacePam() {
+    if (facePam.active || faceAuthenticating) return
+    faceAuthenticating = true
+    faceAttemptSettled = false
+    faceAttemptStartedMs = Date.now()
+    faceStatus = "validating"
+    if (!facePam.start()) {
+      settleFaceAttempt(false)
+      return
+    }
+    faceGuardTimer.restart()
+  }
+
+  // onError and onCompleted can both fire; settle each attempt once.
+  function settleFaceAttempt(success) {
+    if (faceAttemptSettled) return
+    faceAttemptSettled = true
+    faceAuthenticating = false
+    faceGuardTimer.stop()
+    if (!lockRequested) return
+
+    // Timers stand still through a suspend, so a match reported after one may
+    // land before the sleep watch ticks. An attempt that outlived its guard
+    // spanned a sleep, so it counts as one.
+    var now = Date.now()
+    if (success && (now - faceAttemptStartedMs > FaceModel.GUARD_TIMEOUT_MS
+        || FingerprintModel.spannedSleep(now - faceSleepWatch.lastTickMs, faceSleepWatch.interval))) {
+      noteFaceSleep()
+    }
+    if (faceSleptSinceLock) {
+      faceStatus = "slept"
+      return
+    }
+    if (success) {
+      logEvent("face-unlocked")
+      finishUnlock()
+      return
+    }
+    faceFailures += 1
+    faceStatus = faceFailures >= FaceModel.MAX_FAILURES ? "attempts" : "failed"
+    logEvent("face-failed: count=" + faceFailures)
+  }
+
+  function noteFaceSleep() {
+    if (!lockRequested || faceSleptSinceLock) return
+    faceSleptSinceLock = true
+    logEvent("face-blocked: slept")
+    if (facePam.active) facePam.abort()
+    faceGuardTimer.stop()
+    faceAuthenticating = false
+    faceAttemptSettled = true
+    faceStatus = ""
+  }
+
+  // The password field hid: its face message goes with it. A key press
+  // works the status out again.
+  function clearFaceStatus() {
+    if (faceStatus !== "validating") faceStatus = ""
   }
 
   function beginLock() {
@@ -264,6 +395,7 @@ Item {
     Qt.callLater(function() {
       root.refreshBackground()
       root.refreshFingerprintStatus()
+      root.refreshFaceStatus()
     })
 
     return true
@@ -570,6 +702,8 @@ Item {
         authenticatingPassword: root.authenticatingPassword
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
+        faceStatus: root.faceStatus
+        faceInfrared: root.faceInfrared
         inputEnabled: root.lockRequested
         loadBackground: root.locked
         passwordText: root.enteredPassword
@@ -577,6 +711,8 @@ Item {
         onSubmitPassword: function(password) { root.submitPassword(password) }
         onClearFailureRequested: root.failureMessage = ""
         onWakeRequested: root.runWake()
+        onFaceRequested: root.requestFace()
+        onFaceStatusClearRequested: root.clearFaceStatus()
       }
 
     }
@@ -654,6 +790,94 @@ Item {
     onError: function(error) {
       root.settleFingerprintAttempt(true)
     }
+  }
+
+  // Face-only lane: Facelock's sufficient rule above pam_deny. Nothing in it
+  // should ask for input; if something does, give up rather than hang.
+  PamContext {
+    id: facePam
+    config: "omarchy-lock-face"
+    user: root.userName
+
+    onResponseRequiredChanged: {
+      if (!responseRequired) return
+      Qt.callLater(function() {
+        if (facePam.active) facePam.abort()
+        root.settleFaceAttempt(false)
+      })
+    }
+
+    onCompleted: function(result) {
+      root.settleFaceAttempt(result === PamResult.Success)
+    }
+
+    onError: function(error) {
+      root.settleFaceAttempt(false)
+    }
+  }
+
+  // abort() gives no completion signal; settle the attempt here.
+  Timer {
+    id: faceGuardTimer
+    interval: FaceModel.GUARD_TIMEOUT_MS
+    repeat: false
+    onTriggered: {
+      root.logEvent("face-timeout")
+      if (facePam.active) facePam.abort()
+      root.settleFaceAttempt(false)
+    }
+  }
+
+  // Timers stand still through a suspend or hibernation, so the first tick
+  // after one sees the wall clock jump. Runs for the whole lock, which starts
+  // before the system sleeps. A stalled event loop reads the same way and
+  // also turns face unlock off: the safe side.
+  Timer {
+    id: faceSleepWatch
+    interval: 1000
+    repeat: true
+    running: root.lockRequested && root.faceUnlockEnabled
+    property double lastTickMs: 0
+    onRunningChanged: lastTickMs = Date.now()
+    onTriggered: {
+      var now = Date.now()
+      var slept = FingerprintModel.spannedSleep(now - lastTickMs, interval)
+      lastTickMs = now
+      if (slept) root.noteFaceSleep()
+    }
+  }
+
+  Process {
+    id: faceEnrolledProc
+    command: ["bash", "-c", "command -v facelock >/dev/null 2>&1 && exec facelock is-enrolled --quiet"]
+    onExited: function(exitCode) { root.faceEnrolled = exitCode === 0 }
+  }
+
+  // The routers behind the default routes, matched against the trusted
+  // networks by MAC address.
+  Process {
+    id: faceNetworkProc
+    command: ["bash", "-c", "ip -j route show default 2>/dev/null; printf '\\n---\\n'; ip -j neigh show 2>/dev/null"]
+    stdout: StdioCollector { id: faceNetworkOut; waitForEnd: true }
+    onExited: root.applyFaceNetwork(faceNetworkOut.text)
+  }
+
+  FileView {
+    path: "/etc/pam.d/omarchy-lock-face"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.facePamConfigured = /^\s*auth\s+\S+\s+pam_facelock\.so/m.test(text())
+    onLoadFailed: root.facePamConfigured = false
+    onFileChanged: reload()
+  }
+
+  FileView {
+    path: "/etc/facelock/config.toml"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.faceInfrared = FaceModel.parseRequireIr(text())
+    onLoadFailed: root.faceInfrared = true
+    onFileChanged: reload()
   }
 
   // The lock only starts decoding its wallpaper once locked, and a machine
@@ -845,7 +1069,7 @@ Item {
       // Only a password check in flight should hold the display up. The
       // fingerprint PAM stays armed for the whole lock, so gating on
       // `authenticating` here would keep the panel lit until unlock.
-      if (root.lockRequested && !root.authenticatingPassword) root.runBlank()
+      if (root.lockRequested && !root.authenticatingPassword && !root.faceAuthenticating) root.runBlank()
     }
   }
 
@@ -905,6 +1129,15 @@ Item {
     else armBlankTimer()
   }
 
+  // The camera needs the face lit: keep the display up while it looks.
+  onFaceAuthenticatingChanged: {
+    if (!lockRequested) return
+    if (faceAuthenticating) idleBlankTimer.stop()
+    else armBlankTimer()
+  }
+
+  onFaceUnlockEnabledChanged: refreshFaceStatus()
+
   FileView {
     path: "/etc/pam.d/omarchy-lock-password"
     watchChanges: true
@@ -958,6 +1191,17 @@ Item {
         passwordPam: root.passwordPamConfigured,
         fingerprint: root.fingerprintConfigured,
         fingerprintUnavailable: root.fingerprintUnavailable,
+        face: {
+          enabled: root.faceUnlockEnabled,
+          pam: root.facePamConfigured,
+          enrolled: root.faceEnrolled,
+          infrared: root.faceInfrared,
+          trustedNetworks: root.faceTrustedNetworks.length,
+          authenticating: root.faceAuthenticating,
+          failures: root.faceFailures,
+          slept: root.faceSleptSinceLock,
+          status: root.faceStatus
+        },
         authenticating: root.authenticating,
         lastEvent: root.lastEvent,
         lastEventAt: root.lastEventAt

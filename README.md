@@ -38,9 +38,19 @@ Preview it without locking with `omarchy-shell lock preview`. Click to close the
 
 To set your photo, save a square image as `~/.face`.
 
+## Settings
+
+The plugin also brings a small bar button (a face icon) that opens its settings: weather, keeping the screen on, and face unlock with its home networks. Put it beside Omarchy's indicators:
+
+```bash
+omarchy bar put ivancorrea.chromeos-lock --after omarchy.indicators
+```
+
+The button only edits `shell.json`. The options below can also be set by hand.
+
 ## Options
 
-Options go on the plugin's entry in the `plugins` list of `~/.config/omarchy/shell.json`. They apply as soon as the file is saved.
+Options go on the plugin's entry in `~/.config/omarchy/shell.json`: the one in the `plugins` list, or its bar entry once the settings button is on the bar (the bar entry wins). They apply as soon as the file is saved.
 
 ```json
 { "id": "ivancorrea.chromeos-lock", "weather": true, "keepScreenOnAC": true }
@@ -50,6 +60,61 @@ Options go on the plugin's entry in the `plugins` list of `~/.config/omarchy/she
 |---|---|---|
 | `weather` | `true` | Shows the current temperature and conditions next to the clock. |
 | `keepScreenOnAC` | `true` | Keeps the locked screen lit on AC power. Set it to `false` to blank the screen a few seconds after locking, as Omarchy does by default. |
+| `faceUnlock` | `false` | Unlocks with your face through [Facelock](https://github.com/tyvsmith/facelock). See [Face unlock](#face-unlock). |
+| `faceTrustedNetworks` | `[]` | Home networks for face unlock with an ordinary (non-infrared) camera, as `{ "mac": "<router MAC>", "name": "<label>" }`. The settings button fills this in. |
+
+## Face unlock
+
+Face unlock is off by default and the password always works. With it on:
+
+- The camera stays off until you press a key on the lock screen. The password field then says it is checking your face, and the camera looks for a few seconds. Moving the mouse shows the field without turning the camera on.
+- If your face is not recognized, type your password, or press Enter on the empty field to try again. After three misses only the password works until the next lock.
+- After the computer sleeps or hibernates while locked, only the password works.
+- Recognition is Facelock's. The lock never sees camera frames; it asks the `omarchy-lock-face` PAM service and acts on the answer.
+
+### Infrared and ordinary cameras
+
+Facelock refuses ordinary (RGB) cameras unless `require_ir = false` is set in `/etc/facelock/config.toml`, because a good photo can fool them. Facelock rejects still images by default, but that does not stop a video.
+
+- **Infrared camera** (Facelock's default): face unlock works anywhere.
+- **Ordinary camera** (`require_ir = false`): face unlock works only on the home networks you add in the settings, and the lock says so while it checks. A home network is recognized by its router's MAC address, so a network that only copies your Wi-Fi name does not count. Anywhere else, the lock asks for the password.
+
+This is a convenience, not extra security. On an ordinary camera, someone with a good photo or video of you, on your home network, could unlock it.
+
+### Setup
+
+Open the settings button. Until Facelock is ready, it lists the steps and marks each one done as it finds it done, so a step already taken is skipped:
+
+| Step | What it runs |
+|---|---|
+| Install Facelock | Opens Omarchy's floating terminal with `yay -S --needed facelock-bin`. You review and confirm the install there. |
+| Prepare Facelock | `facelock setup --non-interactive --no-pam --systemd --no-enroll`: downloads the models, sets up the key that protects face data, and enables the daemon. |
+| Allow an ordinary camera | Shown unless an infrared camera is found (with `v4l2-ctl`, when installed). Sets `require_ir = false` under `[security]` and, when lower, `threshold = 0.85` under `[recognition]` in `/etc/facelock/config.toml`, then restarts the daemon. |
+| Enroll your face | `facelock enroll` for your user. Look at the camera. |
+| Connect to the lock screen | Creates `/etc/pam.d/omarchy-lock-face` when it is missing, then `facelock pam add --service omarchy-lock-face`. The service ends in `pam_deny.so`, so nothing but a recognized face passes it. This follows Facelock's integration guide and does not touch `sudo`, polkit or the password lock service. |
+
+Every step but the install runs through `pkexec`, so the system's own polkit dialog asks for your password; the plugin never sees it. Each command is a fixed string in `BarWidget.qml`: no setting, network value or probe output reaches it. Then turn on **Unlock with my face** and, with an ordinary camera, add your home network.
+
+To do the same by hand:
+
+```bash
+yay -S facelock-bin
+sudo facelock setup --no-pam --systemd
+test -e /etc/pam.d/omarchy-lock-face || printf '%s\n' '#%PAM-1.0' \
+  'auth       required                    pam_deny.so' \
+  'account    include                     system-local-login' \
+  | sudo tee /etc/pam.d/omarchy-lock-face >/dev/null
+sudo facelock pam add --service omarchy-lock-face --no-confirm
+```
+
+For an ordinary camera, first set `require_ir = false` under `[security]` in `/etc/facelock/config.toml`. Test with `sudo facelock test`; a photo of you should not match. Raising `threshold` under `[recognition]` (0.80 by default) makes a photo less likely to pass.
+
+To undo it, turn the option off, then remove the PAM service:
+
+```bash
+sudo facelock pam remove --service omarchy-lock-face --if-present --no-confirm
+sudo rm /etc/pam.d/omarchy-lock-face
+```
 
 ### Weather and network access
 
